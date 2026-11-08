@@ -1,3 +1,5 @@
+> [← 返回文档目录](../README.md) ｜ 原文件：`CHANGELOG.md`。
+
 # Changelog
 
 ## [2.3.1] - 2026-10-01
