@@ -14,8 +14,16 @@ jobs:
       - uses: actions/setup-node@v7
         with:
           node-version: '20'
-      - run: npm ci || true
-      - run: npx eslint . --ext .js,.ts --max-warnings 0 || true
+
+      # 本仓库是纯浏览器扩展，没有 package.json / package-lock.json / eslint 配置。
+      # 原 workflow 的 `npm ci || true` 与 `npx eslint ... || true` 两步必然失败，
+      # 又被 `|| true` 吞掉，等于什么都没检查。改用 Node 内置语法检查作为真实门禁。
+      - name: 语法检查（扩展脚本）
+        run: |
+          node --check background.js
+          node --check content.js
+          node --check popup.js
+          node --check test/version_test.js
 
   build:
     runs-on: ubuntu-latest
@@ -25,5 +33,9 @@ jobs:
       - uses: actions/setup-node@v7
         with:
           node-version: '20'
-      - run: npm ci || true
-      - run: npm run build --if-present || true
+
+      # test/version_test.js 里 20 个 compareVersions 用例此前从未被任何
+      # workflow 执行过；原来的 `npm run build --if-present || true` 在没有
+      # package.json 时也必然失败并被吞掉。这里让测试成为真正的门禁。
+      - name: 单元测试（compareVersions）
+        run: node test/version_test.js
