@@ -136,60 +136,80 @@ chrome.commands.onCommand.addListener(async (command) => {
     }
 
     if (command === 'execute-operations') {
-      // 获取已保存的操作并发送到 popup (popup 监听消息触发执行)
-      // 直接向 popup 发送消息触发执行
-      // 获取已打开的 popup 视图（chrome.extension.getViews 已废弃，使用 chrome.runtime.getViews）
-      const popupViews = chrome.runtime.getViews({ type: 'popup' });
-      if (popupViews && popupViews.length > 0) {
-        // popup 已打开，可直接通过 postMessage 触发
+      // MV3 service worker 里既没有 chrome.extension.getViews（MV3 已禁用），
+      // 也不存在 chrome.runtime.getViews。原实现调用后者会抛 TypeError，
+      // 被外层 catch 吞掉后快捷键执行完全失效。
+      // 改用 runtime.getContexts 查询 popup 是否打开（Chrome 116+）；
+      // 老版本或无 popup 时由后台直接从 storage 读取并执行。
+      if (await hasOpenPopup()) {
         try {
-          chrome.runtime.sendMessage({ action: 'shortcut-execute' });
+          await chrome.runtime.sendMessage({ action: 'shortcut-execute' });
         } catch (e) {
-          console.warn('无法通知 popup:', e);
+          console.warn('通知 popup 失败，改由后台直接执行:', e);
+          await executeOperationsFromBackground(tab);
         }
       } else {
-        // popup 未打开，则从 storage 读取并向 content script 直接执行
-        try {
-          const result = await chrome.storage.local.get(['operations', 'repeatSettings']);
-          if (result.operations && result.operations.length > 0) {
-            // 先确保 content script 注入
-            try {
-              await chrome.scripting.executeScript({
-                target: { tabId: tab.id },
-                files: ['content.js']
-              });
-            } catch (e) {
-              console.warn('注入 content script 出错或已存在:', e);
-            }
-
-            // 发送执行命令
-            chrome.tabs.sendMessage(tab.id, {
-              action: 'executeOperations',
-              operations: result.operations,
-              repeatInfo: { current: 1, total: 1, loopIndex: 1 }
-            }, (response) => {
-              if (chrome.runtime.lastError) {
-                console.error('执行失败:', chrome.runtime.lastError);
-              } else {
-                debugLog('快捷键执行成功:', response);
-              }
-            });
-          }
-        } catch (err) {
-          console.error('读取操作配置失败:', err);
-        }
+        await executeOperationsFromBackground(tab);
       }
     } else if (command === 'stop-execution') {
       chrome.tabs.sendMessage(tab.id, { action: 'stopExecution' }).catch(() => {});
-      // 也通知 popup 同步状态
-      try {
-        chrome.runtime.sendMessage({ action: 'shortcut-stop' });
-      } catch (e) {}
+      // 也通知 popup 同步状态。sendMessage 返回 Promise，popup 未打开时
+      // 会 reject；try/catch 捕获不到异步拒绝，必须显式 .catch 防止
+      // unhandled rejection 打断 service worker。
+      chrome.runtime.sendMessage({ action: 'shortcut-stop' }).catch(() => {});
     }
   } catch (error) {
     console.error('处理快捷键命令出错:', error);
   }
 });
+
+// 查询是否有打开的 popup 视图（仅 Chrome 116+ 支持 getContexts）
+async function hasOpenPopup() {
+  try {
+    if (typeof chrome.runtime.getContexts !== 'function') return false;
+    const contexts = await chrome.runtime.getContexts({ contextTypes: ['POPUP'] });
+    return Array.isArray(contexts) && contexts.length > 0;
+  } catch (e) {
+    debugLog('查询 popup 上下文失败:', e);
+    return false;
+  }
+}
+
+// 确保 content script 可用：manifest 已声明 content_scripts（<all_urls>），
+// 因此先 ping，只有无响应时才注入，避免重复注入产生第二个消息监听器导致操作执行两遍。
+async function ensureContentScript(tabId) {
+  try {
+    const pong = await chrome.tabs.sendMessage(tabId, { action: 'ping' });
+    if (pong && pong.pong) return;
+  } catch (e) {
+    debugLog('content script 未响应，准备注入:', e);
+  }
+  await chrome.scripting.executeScript({ target: { tabId }, files: ['content.js'] });
+}
+
+// popup 未打开时，后台直接读取已保存的操作并交给 content script 执行
+async function executeOperationsFromBackground(tab) {
+  try {
+    const result = await chrome.storage.local.get(['operations']);
+    if (!result.operations || result.operations.length === 0) {
+      debugLog('快捷键执行：没有已保存的操作');
+      return;
+    }
+    await ensureContentScript(tab.id);
+    const response = await chrome.tabs.sendMessage(tab.id, {
+      action: 'executeOperations',
+      operations: result.operations,
+      repeatInfo: { current: 1, total: 1, loopIndex: 1 }
+    });
+    if (response && !response.success) {
+      console.warn('快捷键执行未成功:', response.error);
+    } else {
+      debugLog('快捷键执行成功:', response);
+    }
+  } catch (err) {
+    console.error('快捷键执行失败:', err);
+  }
+}
 
 // --- Update Checker ---
 // Checks GitHub for the latest release/tag and notifies the user when a newer
@@ -267,11 +287,11 @@ async function checkForUpdate() {
     let releaseUrl = null;
 
     const fetchRelease = async () => {
-      const controller = new AbortController();
-      setTimeout(() => controller.abort(), 10000); // 10s timeout
+      // 直接使用 AbortSignal.timeout；原先创建的 AbortController 与其
+      // setTimeout 从未关联到 signal，既不起超时作用又留下一个悬空定时器。
       const resp = await fetch(
         `https://api.github.com/repos/${GITHUB_REPO}/releases/latest`,
-        { signal: AbortSignal.timeout(10000) }
+        { signal: AbortSignal.timeout(NETWORK_TIMEOUT_MS) }
       );
       if (resp.ok) {
         const data = await resp.json();
@@ -283,7 +303,7 @@ async function checkForUpdate() {
     const fetchTags = async () => {
       const resp = await fetch(
         `https://api.github.com/repos/${GITHUB_REPO}/tags`,
-        { signal: AbortSignal.timeout(10000) }
+        { signal: AbortSignal.timeout(NETWORK_TIMEOUT_MS) }
       );
       if (resp.ok) {
         const data = await resp.json();
@@ -349,15 +369,32 @@ chrome.alarms.onAlarm.addListener((alarm) => {
   }
 });
 
+// 更新通知的存储项清理（点击或关闭时都要移除，避免每次检查留下垃圾键）
+function updateUrlKey(notificationId) {
+  return `updateUrl_${notificationId}`;
+}
+
+function isUpdateNotification(notificationId) {
+  return typeof notificationId === "string" && notificationId.startsWith("update-available-");
+}
+
 // Handle notification click - open release page in a new tab
 chrome.notifications.onClicked.addListener((notificationId) => {
-  if (notificationId.startsWith("update-available-")) {
-    chrome.storage.local.get([`updateUrl_${notificationId}`], (result) => {
-      const url = result[`updateUrl_${notificationId}`];
-      if (url) {
-        chrome.tabs.create({ url: url });
-      }
-      chrome.notifications.clear(notificationId);
-    });
+  if (!isUpdateNotification(notificationId)) return;
+  const key = updateUrlKey(notificationId);
+  chrome.storage.local.get([key], (result) => {
+    const url = result[key];
+    if (url) {
+      chrome.tabs.create({ url: url });
+    }
+    chrome.notifications.clear(notificationId);
+    chrome.storage.local.remove([key]);
+  });
+});
+
+// 用户直接关掉通知时同样清理，防止 updateUrl_* 键无限累积
+chrome.notifications.onClosed.addListener((notificationId) => {
+  if (isUpdateNotification(notificationId)) {
+    chrome.storage.local.remove([updateUrlKey(notificationId)]);
   }
 });

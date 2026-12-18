@@ -60,7 +60,9 @@ class OperationExecutor {
             this.loopIndex = request.repeatInfo.loopIndex;
           }
           this.executeOperations(request.operations, request.repeatInfo)
-            .then(() => sendResponse({ success: true }))
+            // executeOperations 在 SkipIterationError 时返回 { skipped: true }，
+            // 需要透传给 popup，否则「跳过当前迭代」对外表现为一次正常成功。
+            .then(result => sendResponse({ success: true, ...(result || {}) }))
             .catch(error => {
               // 对外返回通用错误消息，避免泄露内部实现细节；详细错误仅记录到控制台
               console.error('操作执行失败:', error);
