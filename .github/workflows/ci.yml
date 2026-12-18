@@ -24,6 +24,7 @@ jobs:
           node --check content.js
           node --check popup.js
           node --check test/version_test.js
+          node --check test/background_regression.test.mjs
 
   build:
     runs-on: ubuntu-latest
@@ -39,3 +40,8 @@ jobs:
       # package.json 时也必然失败并被吞掉。这里让测试成为真正的门禁。
       - name: 单元测试（compareVersions）
         run: node test/version_test.js
+
+      # 原有测试只覆盖 compareVersions，快捷键命令、后台执行路径、
+      # 定时器与通知清理此前从未被任何门禁验证过。
+      - name: 回归测试（后台命令 / 定时器 / 通知）
+        run: node --test test/background_regression.test.mjs

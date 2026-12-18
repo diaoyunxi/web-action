@@ -493,7 +493,8 @@ class OperationManager {
 
   sleepWithCancel(ms) {
     return new Promise((resolve, reject) => {
-      const timeout = setTimeout(resolve, ms);
+      // 定时器到期后必须清掉轮询 interval：原实现只在「用户停止」分支清理，
+      // 正常结束时每一轮循环都会残留一个 100ms 的 interval 直到 popup 关闭。
       const checkStop = setInterval(() => {
         if (this.shouldStop) {
           clearTimeout(timeout);
@@ -501,6 +502,10 @@ class OperationManager {
           reject(new Error('用户停止执行'));
         }
       }, 100);
+      const timeout = setTimeout(() => {
+        clearInterval(checkStop);
+        resolve();
+      }, ms);
     });
   }
 
