@@ -238,7 +238,10 @@ class OperationManager {
     // 监听后台快捷键消息和拾取器消息
     chrome.runtime.onMessage.addListener((request, sender, sendResponse) => {
       if (request.action === 'shortcut-execute') {
+        // 必须显式确认已接收，否则后台会把「无响应」当作 popup 未处理并重复执行
+        sendResponse({ handled: true });
         this.executeAllOperations();
+        return true;
       } else if (request.action === 'shortcut-stop') {
         this.stopExecution();
       } else if (request.action === 'pickerResult') {
@@ -493,7 +496,8 @@ class OperationManager {
 
   sleepWithCancel(ms) {
     return new Promise((resolve, reject) => {
-      const timeout = setTimeout(resolve, ms);
+      // 定时器到期后必须清掉轮询 interval：原实现只在「用户停止」分支清理，
+      // 正常结束时每一轮循环都会残留一个 100ms 的 interval 直到 popup 关闭。
       const checkStop = setInterval(() => {
         if (this.shouldStop) {
           clearTimeout(timeout);
@@ -501,6 +505,10 @@ class OperationManager {
           reject(new Error('用户停止执行'));
         }
       }, 100);
+      const timeout = setTimeout(() => {
+        clearInterval(checkStop);
+        resolve();
+      }, ms);
     });
   }
 
@@ -915,6 +923,11 @@ class OperationManager {
           }
           console.warn('操作执行失败，继续:', response.error);
           this.addLog('error', `操作失败但继续: ${response.error}`);
+        } else if (response && response.skipped) {
+          // SkipIterationError 会返回 { skipped: true, reason }，不能被当成正常完成
+          const reason = response.reason || '条件不满足';
+          this.showStatus(`⏭ 第 ${this.currentRepeat} 次迭代已跳过: ${reason}`, 'warning');
+          this.addLog('warning', `跳过第 ${this.currentRepeat} 次迭代: ${reason}`);
         }
 
         // 条件循环检查
