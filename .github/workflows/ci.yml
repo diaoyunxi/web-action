@@ -25,6 +25,7 @@ jobs:
           node --check popup.js
           node --check test/version_test.js
           node --check test/background_regression.test.mjs
+          node --check test/substitute_variables.test.mjs
 
   build:
     runs-on: ubuntu-latest
@@ -45,3 +46,7 @@ jobs:
       # 定时器与通知清理此前从未被任何门禁验证过。
       - name: 回归测试（后台命令 / 定时器 / 通知）
         run: node --test test/background_regression.test.mjs
+
+      # substituteVariables 的随机类占位符此前从未被任何门禁验证过。
+      - name: 回归测试（占位符替换）
+        run: node --test test/substitute_variables.test.mjs

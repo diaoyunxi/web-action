@@ -450,8 +450,9 @@ class OperationExecutor {
     input = input.replace(/\{\{time\}\}/g,
       `${pad(now.getHours())}:${pad(now.getMinutes())}:${pad(now.getSeconds())}`);
 
-    // {{random}} - 0~1 随机数
-    input = input.replace(/\{\{random\}\}/g, String(Math.random()));
+    // {{random}} - 0~1 随机数。必须用函数式替换：字符串参数只求值一次，
+    // 同一文本里的多个占位符会拿到同一个值（{{uuid}} 同理）。
+    input = input.replace(/\{\{random\}\}/g, () => String(Math.random()));
 
     // {{randomInt:min:max}} - 范围内随机整数
     input = input.replace(/\{\{randomInt:(\d+):(\d+)\}\}/g, (match, min, max) => {
@@ -461,12 +462,14 @@ class OperationExecutor {
       return String(Math.floor(Math.random() * (hi - lo + 1)) + lo);
     });
 
-    // {{uuid}} - 简易 UUID
-    input = input.replace(/\{\{uuid\}\}/g,
+    // {{uuid}} - 简易 UUID（v4 格式）。每个占位符单独生成，避免批量填表时
+    // 同一次替换里的多个 {{uuid}} 全部拿到同一个 ID。
+    const makeUuid = () =>
       'xxxxxxxx-xxxx-4xxx-yxxx-xxxxxxxxxxxx'.replace(/[xy]/g, c => {
         const r = Math.random() * 16 | 0;
         return (c === 'x' ? r : (r & 0x3 | 0x8)).toString(16);
-      }));
+      });
+    input = input.replace(/\{\{uuid\}\}/g, makeUuid);
 
     // {{loopIndex}} - 当前循环次数
     input = input.replace(/\{\{loopIndex\}\}/g, String(this.loopIndex || 1));
