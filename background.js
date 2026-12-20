@@ -498,7 +498,10 @@ chrome.notifications.onClicked.addListener(async (notificationId) => {
         const ret = chrome.tabs.create({ url }, done);
         if (ret && typeof ret.then === 'function') ret.then(done, reject);
       });
-      opened = !!(tab || chrome.runtime.lastError === undefined);
+      // chrome.runtime.lastError 只在回调内部有效，await 之后读到的一定是
+      // undefined；用它兜底会把「callback 收到空 tab」的失败当成建页成功，
+      // 清掉通知与链接后就再也无法重试。只认真实拿到的 Tab 对象。
+      opened = !!tab;
     } catch (e) {
       console.warn('打开更新页失败，保留链接以便重试:', e);
     }

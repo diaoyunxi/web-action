@@ -33,7 +33,8 @@ function loadBackground(opts = {}) {
 
   const chrome = {
     runtime: {
-      lastError: null,
+      // 真实 Chrome 中 chrome.runtime.lastError 仅在回调内部有效，回调外为 undefined
+      lastError: undefined,
       onMessage: { addListener: () => {} },
       onInstalled: { addListener: fn => listeners.onInstalled.push(fn) },
       sendMessage: msg => {
@@ -196,6 +197,21 @@ test('打开更新页失败时保留链接以便重试', async () => {
   await Promise.all(h.listeners.onClicked.map(fn => fn('update-available-789')));
   await new Promise(r => setTimeout(r, 10));
   assert.equal(key in h.storageData, true, '失败时不能删掉唯一的更新链接');
+  h.chrome.tabs.create = origCreate;
+});
+
+test('建页失败（callback 收到空 tab）时保留链接以便重试', async () => {
+  const h = loadBackground();
+  const key = 'updateUrl_update-available-790';
+  h.storageData[key] = 'https://github.com/diaoyunxi/web-action/releases/tag/v9';
+  const origCreate = h.chrome.tabs.create;
+  // callback 形式的 tabs.create 失败时仍会调用 callback，但 tab 为 undefined，
+  // 且没有 Promise 可以 reject；只能靠 callback 拿到的 tab 判断成败。
+  h.chrome.tabs.create = (o, cb) => { h.log.push(['tabs.create', o]); if (cb) cb(undefined); };
+  await Promise.all(h.listeners.onClicked.map(fn => fn('update-available-790')));
+  await new Promise(r => setTimeout(r, 10));
+  assert.equal(key in h.storageData, true, '不能把建页失败误判为成功而删掉链接');
+  assert.equal(h.log.some(x => x[0] === 'storage.remove'), false, '不应清理通知对应的存储项');
   h.chrome.tabs.create = origCreate;
 });
 
