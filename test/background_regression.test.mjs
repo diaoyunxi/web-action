@@ -217,7 +217,8 @@ test('非更新通知不触发清理', () => {
 // ---------------- popup.js sleepWithCancel ----------------
 
 function extractMethod(src, name) {
-  const start = src.indexOf(`  ${name}(`);
+  let start = src.indexOf(`  ${name}(`);
+  if (start === -1) start = src.indexOf(`  async ${name}(`);
   assert.notEqual(start, -1, `未找到 ${name}`);
   let depth = 0, i = start;
   while (i < src.length && src[i] !== '{') i++;
@@ -324,6 +325,46 @@ test('后台执行失败时有用户可见通知', async () => {
   assert.equal(log.some(x => x[0] === 'notifications.create'
     && String(x[1]).startsWith('shortcut-failed-')), true,
     '无 popup 时不能只把错误写进控制台');
+});
+
+test('executeHttpRequest 响应体挂起时仍受超时保护', async () => {
+  const src = extractMethod(contentCode, 'executeHttpRequest');
+  const timers = new Map();
+  let seq = 0;
+  let signal = null;
+  const abortError = () => Object.assign(new Error('aborted'), { name: 'AbortError' });
+  const ctx = vm.createContext({
+    console: { log: () => {}, warn: () => {}, error: () => {} },
+    debugLog: () => {},
+    setTimeout: fn => { const id = ++seq; timers.set(id, fn); return id; },
+    clearTimeout: id => timers.delete(id),
+    AbortController, URL, Math, JSON, parseInt, String, Object, Array, Error, Promise,
+    chrome: { runtime: { sendMessage: () => {} } },
+    fetch: (_u, opts) => {
+      signal = opts.signal;
+      return Promise.resolve({
+        status: 200,
+        headers: { get: () => null },
+        // 真实 fetch 中 body 读取同样受 signal 影响；这里模拟停滞的响应体
+        text: () => new Promise((_resolve, reject) => {
+          if (signal.aborted) reject(abortError());
+          else signal.addEventListener('abort', () => reject(abortError()));
+        }),
+      });
+    },
+  });
+  vm.runInContext(
+    `var obj = { ${src}, substituteVariables: s => s, highlightElement: () => {} };`, ctx);
+  const p = ctx.obj.executeHttpRequest({ httpUrl: 'https://example.com/', httpMethod: 'GET' });
+  await new Promise(r => setTimeout(r, 0)); // 让 fetch 完成、定时器注册/清理
+  for (const fn of [...timers.values()]) fn(); // 推进 30s 超时定时器
+  const outcome = await Promise.race([
+    p.then(() => 'RESOLVED', e => e.message),
+    new Promise(r => setTimeout(() => r('HUNG'), 100)),
+  ]);
+  assert.match(String(outcome), /HTTP请求超时/,
+    `响应体挂起必须被超时中止，实际结果: ${outcome}`);
+  assert.equal(timers.size, 0, '超时定时器最终必须被清理');
 });
 
 test('content.js 初始化幂等，重复注入不建第二个监听器', () => {

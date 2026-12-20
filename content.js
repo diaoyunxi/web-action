@@ -1160,13 +1160,16 @@ class OperationExecutor {
     // 请求超时时间（30秒）
     const REQUEST_TIMEOUT = 30000;
 
+    // 定时器必须覆盖到响应体读取完成：fetch resolve 只代表拿到响应头，
+    // 停滞的 body 流同样会挂住整个操作；提前 clearTimeout 会让 30s 超时
+    // 只对响应头生效。放进 finally 也保证 fetch 抛错时不会留下悬空定时器。
+    let timeoutId = null;
     try {
       const controller = new AbortController();
-      const timeoutId = setTimeout(() => controller.abort(), REQUEST_TIMEOUT);
+      timeoutId = setTimeout(() => controller.abort(), REQUEST_TIMEOUT);
       fetchOptions.signal = controller.signal;
 
       const response = await fetch(url, fetchOptions);
-      clearTimeout(timeoutId);
 
       // 限制响应体大小，防止内存溢出
       const contentLength = response.headers.get('content-length');
@@ -1204,6 +1207,8 @@ class OperationExecutor {
         throw new Error(`HTTP请求超时 (${REQUEST_TIMEOUT}ms)`);
       }
       throw new Error(`HTTP请求失败: ${error.message}`);
+    } finally {
+      if (timeoutId !== null) clearTimeout(timeoutId);
     }
   }
 
