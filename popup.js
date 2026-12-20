@@ -238,7 +238,10 @@ class OperationManager {
     // 监听后台快捷键消息和拾取器消息
     chrome.runtime.onMessage.addListener((request, sender, sendResponse) => {
       if (request.action === 'shortcut-execute') {
+        // 必须显式确认已接收，否则后台会把「无响应」当作 popup 未处理并重复执行
+        sendResponse({ handled: true });
         this.executeAllOperations();
+        return true;
       } else if (request.action === 'shortcut-stop') {
         this.stopExecution();
       } else if (request.action === 'pickerResult') {
@@ -920,6 +923,11 @@ class OperationManager {
           }
           console.warn('操作执行失败，继续:', response.error);
           this.addLog('error', `操作失败但继续: ${response.error}`);
+        } else if (response && response.skipped) {
+          // SkipIterationError 会返回 { skipped: true, reason }，不能被当成正常完成
+          const reason = response.reason || '条件不满足';
+          this.showStatus(`⏭ 第 ${this.currentRepeat} 次迭代已跳过: ${reason}`, 'warning');
+          this.addLog('warning', `跳过第 ${this.currentRepeat} 次迭代: ${reason}`);
         }
 
         // 条件循环检查

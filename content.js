@@ -3394,12 +3394,15 @@ class OperationExecutor {
   }
 }
 
-// 初始化
-const executor = new OperationExecutor();
+// 初始化（幂等）：重复注入时不能再创建第二个 onMessage 监听器
+if (!window.__WA_CONTENT_SCRIPT_LOADED__) {
+  window.__WA_CONTENT_SCRIPT_LOADED__ = true;
+  const executor = new OperationExecutor();
 
-// 页面加载后检查
-if (document.readyState === 'complete') {
-  executor.checkRefreshWait();
-} else {
-  window.addEventListener('load', () => executor.checkRefreshWait());
+  // 页面加载后检查
+  if (document.readyState === 'complete') {
+    executor.checkRefreshWait();
+  } else {
+    window.addEventListener('load', () => executor.checkRefreshWait());
+  }
 }

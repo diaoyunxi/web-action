@@ -28,7 +28,7 @@ function loadBackground(opts = {}) {
   const listeners = { onCommand: [], onInstalled: [], onAlarm: [], onClicked: [], onClosed: [] };
   const storageData = {
     operations: [{ type: 'log', logMessage: 'hello' }],
-    repeatSettings: { enabled: false },
+    repeatSettings: opts.repeatSettings || { enabled: false },
   };
 
   const chrome = {
@@ -38,7 +38,10 @@ function loadBackground(opts = {}) {
       onInstalled: { addListener: fn => listeners.onInstalled.push(fn) },
       sendMessage: msg => {
         log.push(['runtime.sendMessage', msg]);
-        if (env.popupOpen && msg.action === 'shortcut-execute') return Promise.resolve(undefined);
+        if (env.popupOpen && msg.action === 'shortcut-execute' && !env.popupSilent)
+          return Promise.resolve({ handled: true });
+        if (env.popupOpen && msg.action === 'shortcut-execute' && env.popupSilent)
+          return Promise.resolve(undefined); // popup 还没注册监听器：无确认交付
         return Promise.reject(new Error('Could not establish connection. Receiving end does not exist.'));
       },
       getManifest: () => ({ version: '2.3.1' }),
@@ -106,7 +109,7 @@ function loadBackground(opts = {}) {
     await new Promise(r => setTimeout(r, 10));
     return [...log];
   };
-  return { env, log, fire, listeners, storageData };
+  return { env, log, fire, listeners, storageData, chrome };
 }
 
 const has = (log, type, action) => log.some(x => x[0] === type && (x[1]?.action === action || x[2]?.action === action));
@@ -125,6 +128,14 @@ test('快捷键执行：popup 打开时交给 popup，不重复直接执行', as
   const log = await h.fire('execute-operations');
   assert.equal(has(log, 'runtime.sendMessage', 'shortcut-execute'), true);
   assert.equal(has(log, 'tabs.sendMessage', 'executeOperations'), false);
+});
+
+test('快捷键执行：popup 未确认接收时后台兜底', async () => {
+  const h = loadBackground({ popupOpen: true, popupSilent: true });
+  const log = await h.fire('execute-operations');
+  assert.equal(has(log, 'runtime.sendMessage', 'shortcut-execute'), true);
+  assert.equal(has(log, 'tabs.sendMessage', 'executeOperations'), true,
+    '无确认时不能让快捷键静默失效');
 });
 
 test('快捷键执行：content script 未注入时先 ping 失败再按需注入', async () => {
@@ -165,13 +176,27 @@ test('fetchRelease 不再创建悬空 AbortController / 定时器', () => {
   assert.match(bgCode, /AbortSignal\.timeout\(NETWORK_TIMEOUT_MS\)/);
 });
 
-test('通知点击打开更新页并清理 updateUrl 存储项', () => {
+test('通知点击打开更新页并清理 updateUrl 存储项', async () => {
   const h = loadBackground();
   const key = 'updateUrl_update-available-123';
   h.storageData[key] = 'https://github.com/diaoyunxi/web-action/releases/tag/v9';
-  for (const fn of h.listeners.onClicked) fn('update-available-123');
+  await Promise.all(h.listeners.onClicked.map(fn => fn('update-available-123')));
+  await new Promise(r => setTimeout(r, 10));
   assert.equal(key in h.storageData, false);
   assert.equal(h.log.some(x => x[0] === 'tabs.create' && x[1].url.includes('releases/tag')), true);
+});
+
+test('打开更新页失败时保留链接以便重试', async () => {
+  const h = loadBackground();
+  const key = 'updateUrl_update-available-789';
+  h.storageData[key] = 'https://github.com/diaoyunxi/web-action/releases/tag/v9';
+  const origCreate = h.chrome.tabs.create;
+  // 模拟浏览器关闭中：tabs.create 拒绝
+  h.chrome.tabs.create = () => Promise.reject(new Error('browser shutting down'));
+  await Promise.all(h.listeners.onClicked.map(fn => fn('update-available-789')));
+  await new Promise(r => setTimeout(r, 10));
+  assert.equal(key in h.storageData, true, '失败时不能删掉唯一的更新链接');
+  h.chrome.tabs.create = origCreate;
 });
 
 test('通知被直接关闭时也清理 updateUrl 存储项', () => {
@@ -254,4 +279,84 @@ test('CI 运行新增回归测试', () => {
   const ci = fs.readFileSync(path.join(ROOT, '.github/workflows/ci.yml'), 'utf8');
   assert.match(ci, /node --test test\/background_regression\.test\.mjs/);
   assert.match(ci, /node --check test\/background_regression\.test\.mjs/);
+});
+
+// ---------------- 评审意见回归 ----------------
+
+test('后台快捷键遵守保存的重复设置（多次执行）', async () => {
+  const h = loadBackground({ repeatSettings: {
+    enabled: true, mode: 'count', count: 3, interval: 0, stopOnError: false,
+  } });
+  const log = await h.fire('execute-operations');
+  const execs = log.filter(x => x[0] === 'tabs.sendMessage' && x[2]?.action === 'executeOperations');
+  assert.equal(execs.length, 3, '应按配置重复 3 次');
+  assert.equal(execs[0][2].repeatInfo.total, 3);
+  assert.deepEqual(execs.map(x => x[2].repeatInfo.current), [1, 2, 3]);
+});
+
+test('无限重复设置按无限循环语义构造 repeatInfo', async () => {
+  const h = loadBackground({ repeatSettings: {
+    enabled: true, mode: 'infinite', interval: 0, stopOnError: false,
+  } });
+  // 无限循环由 stop-execution 快捷键终止
+  h.listeners.onCommand.forEach(fn => fn('execute-operations'));
+  await new Promise(r => setTimeout(r, 10));
+  h.listeners.onCommand.forEach(fn => fn('stop-execution'));
+  await new Promise(r => setTimeout(r, 20));
+  const execs = h.log.filter(x => x[0] === 'tabs.sendMessage' && x[2]?.action === 'executeOperations');
+  assert.ok(execs.length >= 1);
+  assert.equal(execs[0][2].repeatInfo.total, -1);
+});
+
+test('并发快捷键按 tab 串行，不重复注入', async () => {
+  const h = loadBackground({ popupOpen: false, contentScriptAlive: false });
+  await Promise.all(h.listeners.onCommand.map(fn => fn('execute-operations')));
+  await Promise.all(h.listeners.onCommand.map(fn => fn('execute-operations')));
+  await new Promise(r => setTimeout(r, 20));
+  assert.equal(h.log.filter(x => x[0] === 'executeScript').length, 1,
+    '两次并发 ping 失败也只能注入一次');
+});
+
+test('后台执行失败时有用户可见通知', async () => {
+  const h = loadBackground({ popupOpen: false });
+  h.chrome.storage.local.get = () => Promise.reject(new Error('storage unavailable'));
+  const log = await h.fire('execute-operations');
+  assert.equal(log.some(x => x[0] === 'notifications.create'
+    && String(x[1]).startsWith('shortcut-failed-')), true,
+    '无 popup 时不能只把错误写进控制台');
+});
+
+test('content.js 初始化幂等，重复注入不建第二个监听器', () => {
+  assert.match(contentCode, /window\.__WA_CONTENT_SCRIPT_LOADED__/);
+});
+
+test('popup 处理 skipped 结果并在界面显示', () => {
+  assert.match(popupCode, /response\.skipped/);
+  assert.match(popupCode, /iterations|迭代已跳过/);
+});
+
+test('executeOperations 监听器实际把 skipped 状态透传给 sendResponse', async () => {
+  const src = extractMethod(contentCode, 'initMessageListener');
+  let listener;
+  const ctx = vm.createContext({
+    chrome: { runtime: { onMessage: { addListener: fn => { listener = fn; } } } },
+    console: { log: () => {}, error: () => {}, warn: () => {} },
+    Promise,
+  });
+  vm.runInContext(`var obj = { ${src} }; obj.initMessageListener();`, ctx);
+  assert.ok(listener, '应注册消息监听器');
+  // 监听器是箭头函数，词法 this 指向 vm 里的 obj，不是 listener.call 的参数
+  ctx.obj.shouldStop = false;
+  ctx.obj.loopIndex = 0;
+  ctx.obj.executeOperations = async () => ({ skipped: true, reason: '条件不满足，跳过当前迭代' });
+  const payload = await new Promise(resolve => {
+    const keep = listener({
+      action: 'executeOperations', operations: [{ type: 'log' }],
+      repeatInfo: { current: 1, total: 1, loopIndex: 1 },
+    }, {}, resolve);
+    assert.equal(keep, true, '异步响应必须返回 true 保持通道');
+  });
+  assert.equal(payload.success, true);
+  assert.equal(payload.skipped, true, '跳过信号必须真正出现在响应里');
+  assert.match(payload.reason, /跳过/);
 });
